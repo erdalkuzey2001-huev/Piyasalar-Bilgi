@@ -1,4 +1,8 @@
 import io
+import re
+import time
+import html
+import calendar
 from concurrent.futures import ThreadPoolExecutor
 import requests
 import pandas as pd
@@ -39,6 +43,14 @@ div[data-baseweb="tab-highlight"], div[data-baseweb="tab-border"] {display:none;
 .tbl td {text-align:right; padding:11px 12px; border-bottom:1px solid #EEF0F3;}
 .tbl th:first-child, .tbl td:first-child {text-align:left; font-weight:600;}
 div[data-testid="stMetric"] {background:#fff; border:1px solid #E5E7EB; border-radius:12px; padding:12px 14px;}
+.hg {display:grid; grid-template-columns:repeat(auto-fill,minmax(250px,1fr)); gap:14px; margin-bottom:10px;}
+.hk {background:#fff; border:1px solid #E5E7EB; border-radius:12px; overflow:hidden; display:flex; flex-direction:column;}
+.hk img, .hk .yok {width:100%; height:160px; object-fit:cover; background:#E5E7EB; display:block;}
+.hk .yok {display:flex; align-items:center; justify-content:center; font-size:2rem; color:#9CA3AF;}
+.hk .ic {padding:10px 12px 14px;}
+.hk .kay {font-size:.7rem; font-weight:700; color:#C8102E; text-transform:uppercase;}
+.hk .kay span {color:#6B7280; font-weight:500; text-transform:none;}
+.hk a.bs {color:#111; text-decoration:none; font-weight:700; line-height:1.3; display:block; margin-top:4px;}
 </style>""", unsafe_allow_html=True)
 
 # ---------- AYARLAR ----------
@@ -65,7 +77,21 @@ HISSELER = ["AKBNK.IS", "ARCLK.IS", "ASELS.IS", "BIMAS.IS", "EKGYO.IS", "EREGL.I
             "FROTO.IS", "GARAN.IS", "HEKTS.IS", "ISCTR.IS", "KCHOL.IS", "KRDMD.IS",
             "MGROS.IS", "PETKM.IS", "PGSUS.IS", "SAHOL.IS", "SASA.IS", "SISE.IS",
             "TCELL.IS", "THYAO.IS", "TOASO.IS", "TUPRS.IS", "YKBNK.IS"]
-HABER_SORGULARI = {"Ekonomi": "borsa OR dolar OR altın OR faiz", "Kripto": "bitcoin OR kripto"}
+# Haber kaynakları (RSS). Çalışmayan kaynak atlanır; istediğini ekleyip çıkarabilirsin.
+HABER_KAYNAKLARI = {
+    "Ekonomi": {
+        "Bloomberg HT": "https://www.bloomberght.com/rss",
+        "Habertürk": "https://www.haberturk.com/rss/ekonomi.xml",
+        "NTV": "https://www.ntv.com.tr/ekonomi.rss",
+        "CNN Türk": "https://www.cnnturk.com/feed/rss/ekonomi/news",
+    },
+    "Kripto": {
+        "Cointelegraph TR": "https://tr.cointelegraph.com/rss",
+        "CoinDesk": "https://www.coindesk.com/arc/outboundfeeds/rss/",
+    },
+}
+HABER_YEDEK = {"Ekonomi": "borsa OR dolar OR altın OR faiz", "Kripto": "bitcoin OR kripto"}
+UA = {"User-Agent": "Mozilla/5.0 (compatible; PiyasaPaneli/1.0)"}
 TCMB_SERILER = {
     "TP.TRY.MT01": "1 aya kadar", "TP.TRY.MT02": "3 aya kadar", "TP.TRY.MT03": "6 aya kadar",
     "TP.TRY.MT04": "1 yıla kadar", "TP.TRY.MT05": "1 yıl ve üzeri", "TP.TRY.MT06": "Toplam",
@@ -144,12 +170,104 @@ def kripto_gecmis(coin_id, gun):
     p["Tarih"] = pd.to_datetime(p["t"], unit="ms")
     return p.set_index("Tarih")[["Fiyat ($)"]]
 
+# ---------- HABER ----------
+def resim_bul(e):
+    for anahtar in ("media_thumbnail", "media_content"):
+        for m in e.get(anahtar, []) or []:
+            if m.get("url"):
+                return m["url"]
+    for l in e.get("links", []) or []:
+        if l.get("rel") == "enclosure" and "image" in (l.get("type") or ""):
+            return l.get("href")
+    for en in e.get("enclosures", []) or []:
+        if "image" in (en.get("type") or ""):
+            return en.get("href")
+    metin = (e.get("summary", "") or "") + " ".join(
+        c.get("value", "") for c in (e.get("content", []) or []))
+    m = re.search(r'<img[^>]+src=["\']([^"\']+)', metin)
+    return m.group(1) if m else None
+
+def og_resim(link):
+    try:
+        r = requests.get(link, headers=UA, timeout=6)
+        m = (re.search(r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)', r.text)
+             or re.search(r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:image["\']', r.text))
+        return m.group(1) if m else None
+    except Exception:
+        return None
+
+@st.cache_data(ttl=900)
+def haber_listesi(kaynaklar, adet):
+    kayitlar, gorulen = [], set()
+    for ad, url in kaynaklar:
+        try:
+            r = requests.get(url, headers=UA, timeout=10)
+            r.raise_for_status()
+            f = feedparser.parse(r.content)
+        except Exception:
+            continue
+        for e in f.entries[:8]:
+            baslik = (e.get("title") or "").strip()
+            if not baslik or baslik in gorulen:
+                continue
+            gorulen.add(baslik)
+            ts = calendar.timegm(e.published_parsed) if e.get("published_parsed") else 0
+            kayitlar.append({"kaynak": ad, "baslik": baslik, "link": e.get("link", ""),
+                             "ts": ts, "resim": resim_bul(e)})
+    kayitlar.sort(key=lambda x: x["ts"], reverse=True)
+    kayitlar = kayitlar[:adet]
+    eksik = [k for k in kayitlar if not k["resim"] and k["link"]]
+    if eksik:
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            for k, r in zip(eksik, ex.map(lambda k: og_resim(k["link"]), eksik)):
+                k["resim"] = r
+    return kayitlar
+
 @st.cache_data(ttl=1800)
-def haber(sorgu):
+def haber_yedek(sorgu):
     url = ("https://news.google.com/rss/search?q=" + requests.utils.quote(sorgu)
            + "+when:1d&hl=tr&gl=TR&ceid=TR:tr")
-    return feedparser.parse(url).entries[:15]
+    return feedparser.parse(url).entries[:10]
 
+def once(ts):
+    if not ts:
+        return ""
+    d = int(time.time() - ts)
+    if d < 3600:
+        return f"{max(d // 60, 1)} dk önce"
+    if d < 86400:
+        return f"{d // 3600} sa önce"
+    return f"{d // 86400} gün önce"
+
+def haber_kartlari(kategori, adet):
+    kaynaklar = tuple(HABER_KAYNAKLARI[kategori].items())
+    try:
+        liste = haber_listesi(kaynaklar, adet)
+    except Exception:
+        liste = []
+    if not liste:
+        try:
+            for e in haber_yedek(HABER_YEDEK[kategori])[:adet]:
+                st.markdown(f"- [{e.title}]({e.link})")
+        except Exception:
+            st.info("Haberler şu an alınamadı.")
+        return
+    h = '<div class="hg">'
+    for x in liste:
+        link = html.escape(x["link"], quote=True)
+        if x["resim"]:
+            img = (f'<img src="{html.escape(x["resim"], quote=True)}" '
+                   f'referrerpolicy="no-referrer" loading="lazy" alt="">')
+        else:
+            img = '<div class="yok">📰</div>'
+        h += (f'<div class="hk"><a href="{link}" target="_blank" rel="noopener">{img}</a>'
+              f'<div class="ic"><div class="kay">{html.escape(x["kaynak"])} '
+              f'<span>· {once(x["ts"])}</span></div>'
+              f'<a class="bs" href="{link}" target="_blank" rel="noopener">{html.escape(x["baslik"])}</a>'
+              f'</div></div>')
+    st.markdown(h + "</div>", unsafe_allow_html=True)
+
+# ---------- FAİZ VERİSİ ----------
 @st.cache_data(ttl=6 * 3600)
 def fed_faizi():
     r = requests.get("https://fred.stlouisfed.org/graph/fredgraph.csv?id=FEDFUNDS", timeout=15)
@@ -237,11 +355,7 @@ with sek[0]:
     except Exception as e:
         st.warning(f"Kripto alınamadı: {e}")
     st.markdown('<div class="bolum">Son haberler</div>', unsafe_allow_html=True)
-    try:
-        for e in haber(HABER_SORGULARI["Ekonomi"])[:6]:
-            st.markdown(f"- [{e.title}]({e.link})")
-    except Exception:
-        pass
+    haber_kartlari("Ekonomi", 4)
 
 # --- Borsa
 with sek[1]:
@@ -343,10 +457,6 @@ with sek[5]:
 
 # --- Haber
 with sek[6]:
-    for baslik, sorgu in HABER_SORGULARI.items():
-        st.markdown(f'<div class="bolum">{baslik}</div>', unsafe_allow_html=True)
-        try:
-            for e in haber(sorgu):
-                st.markdown(f"- [{e.title}]({e.link})")
-        except Exception as ex:
-            st.warning(f"Haber alınamadı: {ex}")
+    for kategori in HABER_KAYNAKLARI:
+        st.markdown(f'<div class="bolum">{kategori}</div>', unsafe_allow_html=True)
+        haber_kartlari(kategori, 12)
