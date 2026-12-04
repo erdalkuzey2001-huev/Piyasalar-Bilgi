@@ -9,11 +9,37 @@ from streamlit_autorefresh import st_autorefresh
 st.set_page_config(page_title="Piyasa Paneli", page_icon="📈", layout="wide")
 st_autorefresh(interval=5 * 60 * 1000, key="yenile")  # 5 dk'da bir sayfa yenilenir
 
+# ---------- GÖRÜNÜM ----------
+st.markdown("""
+<style>
+.block-container {padding-top: 1.2rem; padding-bottom: 3rem; max-width: 1200px;}
+div[data-testid="stMetric"] {
+    background: linear-gradient(145deg, #151B27, #1B2333);
+    border: 1px solid #263044; border-radius: 16px;
+    padding: 14px 16px; box-shadow: 0 2px 10px rgba(0,0,0,.25);
+}
+div[data-testid="stMetricLabel"] p {color: #9AA4B5; font-size: .85rem;}
+div[data-testid="stMetricValue"] {font-weight: 700;}
+button[data-baseweb="tab"] {font-weight: 600;}
+h2, h3 {letter-spacing: .2px;}
+.baslik {
+    font-size: 1.9rem; font-weight: 800; margin-bottom: 0;
+    background: linear-gradient(90deg, #F5B301, #FF7A00);
+    -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+}
+.alt {color: #7F8AA0; font-size: .8rem; margin-bottom: .8rem;}
+</style>
+""", unsafe_allow_html=True)
+
 # ---------- AYARLAR ----------
 COINLER = {
     "bitcoin": "BTC", "ethereum": "ETH", "solana": "SOL", "binancecoin": "BNB",
     "ripple": "XRP", "cardano": "ADA", "dogecoin": "DOGE", "avalanche-2": "AVAX",
     "chainlink": "LINK", "the-open-network": "TON", "polkadot": "DOT", "litecoin": "LTC",
+}
+DOVIZ = {
+    "Dolar/TL": "USDTRY=X", "Euro/TL": "EURTRY=X",
+    "Sterlin/TL": "GBPTRY=X", "İsviçre Frankı/TL": "CHFTRY=X",
 }
 OZ_GRAM = 31.1035
 HABER_SORGULARI = {
@@ -62,6 +88,12 @@ def kripto_gecmis(coin_id, gun):
 def son_fiyat(sembol):
     h = yf.Ticker(sembol).history(period="5d")["Close"].dropna()
     return float(h.iloc[-1]), float(h.iloc[-1] / h.iloc[-2] * 100 - 100)
+
+@st.cache_data(ttl=900)
+def gecmis(sembol, periyot):
+    h = yf.Ticker(sembol).history(period=periyot)["Close"].dropna().copy()
+    h.index = h.index.tz_localize(None)
+    return h.rename("Fiyat").to_frame()
 
 @st.cache_data(ttl=900)
 def gram_gecmis(sembol, periyot):
@@ -118,11 +150,21 @@ def tcmb_faiz(anahtar):
 def kart(etiket, deger, degisim=None):
     st.metric(etiket, deger, None if degisim is None else f"{degisim:+.2f}%")
 
-# ---------- ARAYÜZ ----------
-st.title("📈 Piyasa Paneli")
-st.caption("Son yenileme: " + pd.Timestamp.now(tz="Europe/Istanbul").strftime("%d.%m.%Y %H:%M"))
+def kart_izgara(kartlar, sutun=2):
+    for i in range(0, len(kartlar), sutun):
+        cols = st.columns(sutun)
+        for col, (e, d, c) in zip(cols, kartlar[i:i + sutun]):
+            with col:
+                kart(e, d, c)
 
-sek = st.tabs(["Özet", "Kripto", "Altın/Gümüş", "Borsa", "Faiz", "Haber"])
+# ---------- ARAYÜZ ----------
+st.markdown('<p class="baslik">📈 Piyasa Paneli</p>', unsafe_allow_html=True)
+st.markdown(
+    '<p class="alt">Son yenileme: '
+    + pd.Timestamp.now(tz="Europe/Istanbul").strftime("%d.%m.%Y %H:%M") + "</p>",
+    unsafe_allow_html=True)
+
+sek = st.tabs(["Özet", "Kripto", "Altın/Gümüş", "Döviz", "Borsa", "Faiz", "Haber"])
 
 # Ortak veriler
 try:
@@ -136,25 +178,33 @@ except Exception as e:
     veri_ok = False
     st.error(f"Döviz/altın verisi alınamadı: {e}")
 
+# --- Özet
 with sek[0]:
-    c1, c2 = st.columns(2)
+    ozet = []
     try:
         k = kripto()
-        btc = k[k.Sembol == "BTC"].iloc[0]
-        with c1: kart("Bitcoin ($)", f"{btc['Fiyat ($)']:,.0f}", btc["24s %"])
+        for s in ["BTC", "ETH"]:
+            satir = k[k.Sembol == s].iloc[0]
+            ozet.append((f"{s} ($)", f"{satir['Fiyat ($)']:,.0f}", satir["24s %"]))
     except Exception as e:
         st.warning(f"Kripto alınamadı: {e}")
     if veri_ok:
-        with c2: kart("Dolar/TL", f"{usdtry:.2f}", usdtry_d)
-        c3, c4 = st.columns(2)
-        with c3: kart("Gram altın (₺)", f"{gram_alt:,.0f}", ons_alt_d)
-        with c4: kart("Ons altın ($)", f"{ons_alt:,.0f}", ons_alt_d)
+        ozet.append(("Dolar/TL", f"{usdtry:.2f}", usdtry_d))
+        try:
+            eur, eur_d = son_fiyat("EURTRY=X")
+            ozet.append(("Euro/TL", f"{eur:.2f}", eur_d))
+        except Exception:
+            pass
+        ozet.append(("Gram altın (₺)", f"{gram_alt:,.0f}", ons_alt_d))
+        ozet.append(("Gram gümüş (₺)", f"{gram_gum:,.2f}", ons_gum_d))
     try:
         bist, bist_d = son_fiyat("XU100.IS")
-        kart("BIST 100", f"{bist:,.0f}", bist_d)
+        ozet.append(("BIST 100", f"{bist:,.0f}", bist_d))
     except Exception:
         pass
+    kart_izgara(ozet)
 
+# --- Kripto
 with sek[1]:
     try:
         df = kripto()
@@ -175,15 +225,15 @@ with sek[1]:
     except Exception as e:
         st.warning(f"Grafik alınamadı (CoinGecko limiti olabilir, biraz sonra dene): {e}")
 
+# --- Altın/Gümüş
 with sek[2]:
     if veri_ok:
-        a, b = st.columns(2)
-        with a:
-            kart("Gram altın (₺)", f"{gram_alt:,.0f}", ons_alt_d)
-            kart("Ons altın ($)", f"{ons_alt:,.2f}", ons_alt_d)
-        with b:
-            kart("Gram gümüş (₺)", f"{gram_gum:,.2f}", ons_gum_d)
-            kart("Ons gümüş ($)", f"{ons_gum:,.2f}", ons_gum_d)
+        kart_izgara([
+            ("Gram altın (₺)", f"{gram_alt:,.0f}", ons_alt_d),
+            ("Gram gümüş (₺)", f"{gram_gum:,.2f}", ons_gum_d),
+            ("Ons altın ($)", f"{ons_alt:,.2f}", ons_alt_d),
+            ("Ons gümüş ($)", f"{ons_gum:,.2f}", ons_gum_d),
+        ])
         st.caption("Gram fiyat = ons × USD/TRY ÷ 31,1035. Serbest piyasa/kuyumcu fiyatından farklı olabilir.")
 
     st.subheader("Gram fiyat grafiği")
@@ -194,7 +244,27 @@ with sek[2]:
     except Exception as e:
         st.warning(f"Grafik alınamadı: {e}")
 
+# --- Döviz
 with sek[3]:
+    kartlar = []
+    for ad, kod in DOVIZ.items():
+        try:
+            f, d = son_fiyat(kod)
+            kartlar.append((ad, f"{f:.3f}", d))
+        except Exception:
+            pass
+    kart_izgara(kartlar)
+
+    st.subheader("Kur grafiği")
+    dsec = st.selectbox("Kur", list(DOVIZ), index=0)
+    dper = st.radio("Süre", list(PERIYOTLAR), index=1, horizontal=True, key="doviz_per")
+    try:
+        st.line_chart(gecmis(DOVIZ[dsec], PERIYOTLAR[dper]))
+    except Exception as e:
+        st.warning(f"Grafik alınamadı: {e}")
+
+# --- Borsa
+with sek[4]:
     st.caption("Yahoo Finance verisi, ~15 dk gecikmeli. Hisse kodlarını istediğin gibi değiştir.")
     kodlar = st.text_input("Hisse kodları (virgülle)", "THYAO.IS, ASELS.IS, GARAN.IS, XU100.IS")
     satirlar = []
@@ -206,7 +276,8 @@ with sek[3]:
             satirlar.append({"Kod": kod, "Fiyat": None, "Günlük %": None})
     st.dataframe(pd.DataFrame(satirlar), hide_index=True, use_container_width=True)
 
-with sek[4]:
+# --- Faiz
+with sek[5]:
     st.subheader("ABD (Fed) faizi")
     try:
         ff = fed_faizi()
@@ -233,11 +304,7 @@ with sek[4]:
             veri_sutunlari = [c for c in t.columns if c != "Tarih"]
             son = t.dropna(how="all", subset=veri_sutunlari).iloc[-1]
             st.caption(f"Son veri: {son['Tarih']:%d.%m.%Y}")
-            for i in range(0, len(veri_sutunlari), 2):
-                cols = st.columns(2)
-                for col, ad in zip(cols, veri_sutunlari[i:i + 2]):
-                    with col:
-                        st.metric(ad, f"{son[ad]:.2f}")
+            kart_izgara([(ad, f"{son[ad]:.2f}", None) for ad in veri_sutunlari])
             st.line_chart(t.set_index("Tarih")[["3 aya kadar", "Toplam"]])
             with st.expander("Tablo"):
                 st.dataframe(t.sort_values("Tarih", ascending=False).head(12),
@@ -247,7 +314,8 @@ with sek[4]:
     else:
         st.info("EVDS API anahtarı eklenmemiş (Secrets'a EVDS_KEY yaz).")
 
-with sek[5]:
+# --- Haber
+with sek[6]:
     for baslik, sorgu in HABER_SORGULARI.items():
         st.subheader(baslik)
         try:
