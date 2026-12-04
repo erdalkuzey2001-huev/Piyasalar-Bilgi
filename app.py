@@ -20,6 +20,15 @@ HABER_SORGULARI = {
     "Ekonomi": "borsa OR dolar OR altın OR faiz",
     "Kripto": "bitcoin OR kripto",
 }
+# EVDS: TL mevduat faizi (akım, %). Sıra EVDS'teki listeye göre varsayıldı.
+TCMB_SERILER = {
+    "TP.TRY.MT01": "1 aya kadar",
+    "TP.TRY.MT02": "3 aya kadar",
+    "TP.TRY.MT03": "6 aya kadar",
+    "TP.TRY.MT04": "1 yıla kadar",
+    "TP.TRY.MT05": "1 yıl ve üzeri",
+    "TP.TRY.MT06": "Toplam",
+}
 
 # ---------- VERİ FONKSİYONLARI ----------
 @st.cache_data(ttl=120)
@@ -56,16 +65,33 @@ def fed_faizi():
     return pd.read_csv(io.StringIO(r.text)).tail(24)
 
 @st.cache_data(ttl=6 * 3600)
-def tcmb_faiz(seri, anahtar):
-    r = requests.get(
-        "https://evds2.tcmb.gov.tr/service/evds/",
-        params={"series": seri, "startDate": "01-01-2024",
-                "endDate": pd.Timestamp.today().strftime("%d-%m-%Y"),
-                "type": "json"},
-        headers={"key": anahtar}, timeout=20,
-    )
-    r.raise_for_status()
-    return pd.DataFrame(r.json()["items"])
+def tcmb_faiz(anahtar):
+    seri = "-".join(TCMB_SERILER)
+    bas = (pd.Timestamp.today() - pd.Timedelta(days=365)).strftime("%d-%m-%Y")
+    bit = pd.Timestamp.today().strftime("%d-%m-%Y")
+    adresler = [
+        f"https://evds3.tcmb.gov.tr/igmevdsms-dis/series={seri}&startDate={bas}&endDate={bit}&type=json",
+        f"https://evds2.tcmb.gov.tr/service/evds/series={seri}&startDate={bas}&endDate={bit}&type=json",
+    ]
+    son_hata = None
+    df = None
+    for url in adresler:
+        try:
+            r = requests.get(url, headers={"key": anahtar}, timeout=20)
+            r.raise_for_status()
+            df = pd.DataFrame(r.json()["items"])
+            break
+        except Exception as e:
+            son_hata = e
+    if df is None:
+        raise son_hata
+    df = df.drop(columns=["UNIXTIME"], errors="ignore")
+    df = df.rename(columns={k.replace(".", "_"): v for k, v in TCMB_SERILER.items()})
+    df["Tarih"] = pd.to_datetime(df["Tarih"], format="%d-%m-%Y", errors="coerce")
+    for c in df.columns:
+        if c != "Tarih":
+            df[c] = pd.to_numeric(df[c], errors="coerce")
+    return df.sort_values("Tarih")
 
 def kart(etiket, deger, degisim=None):
     st.metric(etiket, deger, None if degisim is None else f"{degisim:+.2f}%")
@@ -153,18 +179,33 @@ with sek[4]:
     except Exception:
         pass
 
-    st.subheader("Türkiye (TCMB)")
+    st.subheader("Türkiye")
+    pf = st.secrets.get("POLITIKA_FAIZI", "")
+    if pf:
+        st.metric("TCMB politika faizi (%)", pf)
+        st.caption("Son karar tarihi: " + str(st.secrets.get("POLITIKA_TARIHI", "-")))
+
+    st.markdown("**TL mevduat faizleri (TCMB/EVDS, akım, %)**")
     anahtar = st.secrets.get("EVDS_KEY", "")
-    seri = st.secrets.get("EVDS_SERI", "")
-    if anahtar and seri:
+    if anahtar:
         try:
-            t = tcmb_faiz(seri, anahtar)
-            st.dataframe(t.tail(12), hide_index=True)
+            t = tcmb_faiz(anahtar)
+            veri_sutunlari = [c for c in t.columns if c != "Tarih"]
+            son = t.dropna(how="all", subset=veri_sutunlari).iloc[-1]
+            st.caption(f"Son veri: {son['Tarih']:%d.%m.%Y}")
+            for i in range(0, len(veri_sutunlari), 2):
+                cols = st.columns(2)
+                for col, ad in zip(cols, veri_sutunlari[i:i + 2]):
+                    with col:
+                        st.metric(ad, f"{son[ad]:.2f}")
+            st.line_chart(t.set_index("Tarih")[["3 aya kadar", "Toplam"]])
+            with st.expander("Tablo"):
+                st.dataframe(t.sort_values("Tarih", ascending=False).head(12),
+                             hide_index=True, use_container_width=True)
         except Exception as e:
             st.warning(f"TCMB verisi alınamadı: {e}")
     else:
-        st.info("TCMB faizi için EVDS API anahtarı ve seri kodu gerekiyor "
-                "(secrets'a EVDS_KEY ve EVDS_SERI ekle).")
+        st.info("EVDS API anahtarı eklenmemiş (Secrets'a EVDS_KEY yaz).")
 
 with sek[5]:
     for baslik, sorgu in HABER_SORGULARI.items():
