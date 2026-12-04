@@ -29,6 +29,7 @@ TCMB_SERILER = {
     "TP.TRY.MT05": "1 yıl ve üzeri",
     "TP.TRY.MT06": "Toplam",
 }
+PERIYOTLAR = {"1 ay": "1mo", "3 ay": "3mo", "6 ay": "6mo", "1 yıl": "1y"}
 
 # ---------- VERİ FONKSİYONLARI ----------
 @st.cache_data(ttl=120)
@@ -47,10 +48,31 @@ def kripto():
                             "market_cap": "Piyasa Değeri"})
     return df[["Sembol", "Fiyat ($)", "24s %", "Piyasa Değeri"]]
 
+@st.cache_data(ttl=600)
+def kripto_gecmis(coin_id, gun):
+    r = requests.get(
+        f"https://api.coingecko.com/api/v3/coins/{coin_id}/market_chart",
+        params={"vs_currency": "usd", "days": gun}, timeout=15)
+    r.raise_for_status()
+    p = pd.DataFrame(r.json()["prices"], columns=["t", "Fiyat ($)"])
+    p["Tarih"] = pd.to_datetime(p["t"], unit="ms")
+    return p.set_index("Tarih")[["Fiyat ($)"]]
+
 @st.cache_data(ttl=300)
 def son_fiyat(sembol):
     h = yf.Ticker(sembol).history(period="5d")["Close"].dropna()
     return float(h.iloc[-1]), float(h.iloc[-1] / h.iloc[-2] * 100 - 100)
+
+@st.cache_data(ttl=900)
+def gram_gecmis(sembol, periyot):
+    ons = yf.Ticker(sembol).history(period=periyot)["Close"].copy()
+    kur = yf.Ticker("USDTRY=X").history(period=periyot)["Close"].copy()
+    ons.index = ons.index.tz_localize(None).normalize()
+    kur.index = kur.index.tz_localize(None).normalize()
+    ons = ons[~ons.index.duplicated(keep="last")]
+    kur = kur[~kur.index.duplicated(keep="last")]
+    df = pd.concat([ons.rename("ons"), kur.rename("kur")], axis=1).sort_index().ffill().dropna()
+    return (df["ons"] * df["kur"] / OZ_GRAM).rename("Gram (₺)").to_frame()
 
 @st.cache_data(ttl=1800)
 def haber(sorgu):
@@ -143,6 +165,16 @@ with sek[1]:
     except Exception as e:
         st.error(f"Kripto verisi alınamadı: {e}")
 
+    st.subheader("Fiyat grafiği")
+    secim = st.selectbox("Coin", list(COINLER.values()), index=0)
+    gun = st.radio("Süre", [7, 30, 90, 365], index=1, horizontal=True,
+                   format_func=lambda x: f"{x} gün", key="kripto_gun")
+    coin_id = {v: k for k, v in COINLER.items()}[secim]
+    try:
+        st.line_chart(kripto_gecmis(coin_id, gun))
+    except Exception as e:
+        st.warning(f"Grafik alınamadı (CoinGecko limiti olabilir, biraz sonra dene): {e}")
+
 with sek[2]:
     if veri_ok:
         a, b = st.columns(2)
@@ -153,6 +185,14 @@ with sek[2]:
             kart("Gram gümüş (₺)", f"{gram_gum:,.2f}", ons_gum_d)
             kart("Ons gümüş ($)", f"{ons_gum:,.2f}", ons_gum_d)
         st.caption("Gram fiyat = ons × USD/TRY ÷ 31,1035. Serbest piyasa/kuyumcu fiyatından farklı olabilir.")
+
+    st.subheader("Gram fiyat grafiği")
+    metal = st.radio("Metal", ["Altın", "Gümüş"], horizontal=True, key="metal")
+    per = st.radio("Süre", list(PERIYOTLAR), index=1, horizontal=True, key="metal_per")
+    try:
+        st.line_chart(gram_gecmis("GC=F" if metal == "Altın" else "SI=F", PERIYOTLAR[per]))
+    except Exception as e:
+        st.warning(f"Grafik alınamadı: {e}")
 
 with sek[3]:
     st.caption("Yahoo Finance verisi, ~15 dk gecikmeli. Hisse kodlarını istediğin gibi değiştir.")
